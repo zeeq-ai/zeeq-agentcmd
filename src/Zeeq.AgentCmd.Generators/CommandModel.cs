@@ -31,6 +31,8 @@ internal sealed class CommandModel
         System = "",
         User = "";
     public int Revision;
+    public bool ResultParser,
+        VerifySchema;
     public string DefinitionHash = "",
         ContractSignature = "";
     public List<PropertyModel> ParametersShape = new List<PropertyModel>();

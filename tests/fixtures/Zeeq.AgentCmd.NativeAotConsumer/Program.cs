@@ -240,10 +240,11 @@ sealed class DemoClient : IChatClient
         {
             body = """{"Seller":"Example Co"}""";
         }
-        else if (
-            prompt.StartsWith("LINES ", StringComparison.Ordinal)
-            || prompt.StartsWith("QUICK ", StringComparison.Ordinal)
-        )
+        else if (prompt.StartsWith("LINES ", StringComparison.Ordinal))
+        {
+            body = "SKU1\nSKU2";
+        }
+        else if (prompt.StartsWith("QUICK ", StringComparison.Ordinal))
         {
             body = """{"Count":2}""";
         }
@@ -290,7 +291,12 @@ sealed class ObservingClient(IChatClient inner) : DelegatingChatClient(inner)
         CancellationToken cancellationToken = default
     )
     {
-        if (options?.ResponseFormat is not ChatResponseFormatJson { Schema: not null })
+        var custom = messages.Any(m => m.Text.StartsWith("LINES ", StringComparison.Ordinal));
+        if (
+            custom
+                ? options?.ResponseFormat != ChatResponseFormat.Text
+                : options?.ResponseFormat is not ChatResponseFormatJson { Schema: not null }
+        )
         {
             throw new InvalidOperationException(
                 "The host middleware did not receive the command schema."

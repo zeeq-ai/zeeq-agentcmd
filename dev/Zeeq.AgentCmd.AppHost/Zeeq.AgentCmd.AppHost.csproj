@@ -7,5 +7,7 @@
     <PackageReference Include="Aspire.Hosting.AppHost" />
     <PackageReference Include="Aspire.Hosting.Dotnet" />
     <PackageReference Include="MessagePack" />
+    <!-- Override the AppHost transitive version flagged by NU1903 during solution restore. -->
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 </Project>

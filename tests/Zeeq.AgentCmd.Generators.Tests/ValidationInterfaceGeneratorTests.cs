@@ -8,6 +8,23 @@ namespace Zeeq.AgentCmd.Generators.Tests;
 public sealed class ValidationInterfaceGeneratorTests
 {
     [Test]
+    public async Task ParserMustUseTheExactResultType()
+    {
+        var wrong = Generate(
+            "IResultParser<Input>",
+            "public static ParseResult<Input> Parse(string text) => new ParseResult<Input>.Parsed(new(text));"
+        );
+        await Assert.That(wrong.GeneratorDiagnostics.Any(d => d.Id == "AGENTCMD001")).IsTrue();
+
+        var valid = Generate(
+            "IResultParser<Output>",
+            "static ParseResult<Output> IResultParser<Output>.Parse(string text) => new ParseResult<Output>.Parsed(new(text));"
+        );
+        await Assert.That(valid.CompilerDiagnostics.Length).IsEqualTo(0);
+        await Assert.That(valid.GeneratorDiagnostics.Length).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task CompilerRequiresAnImplementationWhenACommandOptsIn()
     {
         var result = Generate(

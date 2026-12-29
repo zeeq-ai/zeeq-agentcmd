@@ -26,7 +26,8 @@ public interface IInputValidator<TParameters>
 /// The generated command checks its structural contract before calling this hook.
 /// Implementations should be deterministic, synchronous, and independent of ambient
 /// state. A direct generic call to this interface runs only the authored hook, not the
-/// structural checks.
+/// structural checks. A returned reason ends the route unless the profile selects
+/// <see cref="OutputRetryMode.ParsingAndValidation"/>. A thrown exception is terminal.
 /// </remarks>
 public interface IResultValidator<TResult>
 {
@@ -34,4 +35,17 @@ public interface IResultValidator<TResult>
     /// <param name="result">The result to validate.</param>
     /// <returns>An error reason, or null when the result is valid.</returns>
     static abstract string? ValidateResult(TResult result);
+}
+
+/// <summary>
+/// Opts a command into text responses. The prompt must describe the record grammar.
+/// Return a rejection for malformed model output. Throwing signals a hook defect
+/// and stops the route. Parsing must be deterministic and safe to repeat.
+/// </summary>
+/// <typeparam name="TResult">The command's entire result, including all records.</typeparam>
+public interface IResultParser<TResult>
+{
+    /// <summary>Reads one complete response before structural and business checks.</summary>
+    /// <param name="text">The text returned by the configured client pipeline.</param>
+    static abstract ParseResult<TResult> Parse(string text);
 }

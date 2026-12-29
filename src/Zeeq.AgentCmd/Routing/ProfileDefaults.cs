@@ -21,8 +21,12 @@ public sealed record ProfileDefaults(
     ReasoningOutput? ReasoningOutput = null
 )
 {
+    /// <summary>How this destination receives JSON commands. Custom text parsers always request text.</summary>
+    public JsonRequestMode JsonMode { get; init; }
+
     internal bool IsEmpty =>
-        Temperature is null
+        JsonMode == JsonRequestMode.NativeSchema
+        && Temperature is null
         && MaxOutputTokens is null
         && ReasoningEffort is null
         && TopP is null
@@ -30,7 +34,8 @@ public sealed record ProfileDefaults(
         && ReasoningOutput is null;
 
     internal bool IsValid =>
-        (Temperature is not float temperature || float.IsFinite(temperature))
+        Enum.IsDefined(JsonMode)
+        && (Temperature is not float temperature || float.IsFinite(temperature))
         && (TopP is not float topP || float.IsFinite(topP) && topP is >= 0 and <= 1)
         && (MaxOutputTokens is null or > 0)
         && (TopK is null or > 0);

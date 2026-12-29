@@ -9,7 +9,7 @@
          move a statement outside its intended conditional or loop. -->
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <WarningsAsErrors>$(WarningsAsErrors);CS8509;CS8524</WarningsAsErrors>
-    <Version>0.1.0-alpha.1</Version>
+    <Version>0.1.0-alpha.2</Version>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <IsPackable>false</IsPackable>
     <Deterministic>true</Deterministic>

@@ -7,9 +7,9 @@ var repository = Path.GetFullPath(args.Length > 0 ? args[0] : Directory.GetCurre
 var packageDirectory = Path.Combine(repository, "artifacts", "packages");
 var packageNames = new[]
 {
-    "Zeeq.AgentCmd.0.1.0-alpha.1.nupkg",
-    "Zeeq.AgentCmd.Providers.0.1.0-alpha.1.nupkg",
-    "Zeeq.AgentCmd.OpenTelemetry.0.1.0-alpha.1.nupkg",
+    "Zeeq.AgentCmd.0.1.0-alpha.2.nupkg",
+    "Zeeq.AgentCmd.Providers.0.1.0-alpha.2.nupkg",
+    "Zeeq.AgentCmd.OpenTelemetry.0.1.0-alpha.2.nupkg",
 };
 foreach (var name in packageNames)
 {
@@ -143,6 +143,56 @@ try
     {
         throw new InvalidOperationException(
             "The exact quick-start program did not return the expected invoice."
+        );
+    }
+
+    // Run the exact C# fences. Compilation alone cannot show whether a fallback
+    // ran or a custom parser silently accepted a partial batch.
+    var retryGuide = Path.Combine(
+        repository,
+        "docs",
+        "content",
+        "2.guides",
+        "2.retry-and-fallback.md"
+    );
+    var retryApp = Path.Combine(tempRoot, "retry-app");
+    Directory.CreateDirectory(retryApp);
+    File.WriteAllText(Path.Combine(retryApp, "retry-app.csproj"), projectText);
+    File.Copy(Path.Combine(app, "NuGet.Config"), Path.Combine(retryApp, "NuGet.Config"));
+    File.Copy(Path.Combine(app, "ExtractInvoice.cs"), Path.Combine(retryApp, "ExtractInvoice.cs"));
+    foreach (var name in new[] { "Program.cs", "Replies.cs", "ExtractItems.cs" })
+    {
+        File.WriteAllText(Path.Combine(retryApp, name), Fence(retryGuide, "csharp", name));
+    }
+    File.AppendAllText(
+        Path.Combine(retryApp, "Program.cs"),
+        Environment.NewLine
+            + Fence(retryGuide, "csharp", "Retry options")
+            + Environment.NewLine
+            + Fence(retryGuide, "csharp", "Run the parser")
+    );
+    await Run(
+        retryApp,
+        "build",
+        "retry-app.csproj",
+        "-p:TreatWarningsAsErrors=true",
+        "-p:JsonSerializerIsReflectionEnabledByDefault=false",
+        "-p:RestorePackagesPath=" + packages
+    );
+    var retryOutput = await Run(retryApp, "run", "--no-build", "--project", "retry-app.csproj");
+    if (
+        !retryOutput
+            .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .SequenceEqual([
+                "initial rejected Parsing",
+                "retry rejected Parsing",
+                "fallback success",
+                "Stored 2 items in 2 attempts",
+            ])
+    )
+    {
+        throw new InvalidOperationException(
+            "The documented rejection and fallback sequence changed."
         );
     }
 
@@ -291,12 +341,12 @@ try
         new XElement(
             "PackageReference",
             new XAttribute("Include", "Zeeq.AgentCmd.Providers"),
-            new XAttribute("Version", "0.1.0-alpha.1")
+            new XAttribute("Version", "0.1.0-alpha.2")
         ),
         new XElement(
             "PackageReference",
             new XAttribute("Include", "Zeeq.AgentCmd.OpenTelemetry"),
-            new XAttribute("Version", "0.1.0-alpha.1")
+            new XAttribute("Version", "0.1.0-alpha.2")
         )
     );
     project.Save(Path.Combine(telemetryApp, "telemetry-app.csproj"));
@@ -387,7 +437,7 @@ try
     }
 
     Console.WriteLine(
-        "Exact quick-start, command anatomy and telemetry examples ran; context, support, outcome, composition, experiment and exporter fences compiled; JSON reflection is disabled."
+        "Exact quick-start, retry, command anatomy and telemetry examples ran; context, support, outcome, composition, experiment and exporter fences compiled; JSON reflection is disabled."
     );
 }
 finally

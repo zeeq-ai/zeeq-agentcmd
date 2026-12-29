@@ -190,6 +190,11 @@ public sealed record ExecutionEvent(string Kind, CommandExecutionContext Context
 {
     /// <inheritdoc />
     public override CapturedContext Operation => Context.Operation;
+    /// <summary>Bounded output category for a rejected attempt. Raw output and authored rejection text stay out of the journal.</summary>
+    public OutputIssue? Rejection
+    {
+        get; init;
+    }
 }
 
 /// <summary>Observation of a composition root, step, or publication.</summary>

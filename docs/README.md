@@ -34,8 +34,8 @@ state their prerequisites. Illustrative scenarios are labeled. NativeAOT and
 alpha limits remain explicit. Do not imply that local packages are on NuGet.org.
 
 `scripts/verify-docs-examples.cs` extracts the exact named C# and project fences
-from the Markdown. It runs the quick start and offline telemetry/evaluation
-example against local packages. It also compiles the selected context,
+from the Markdown. It runs the quick start, the retry and fallback guide, the text
+parser and the offline telemetry example against local packages. It also compiles the selected context,
 inspection, support, composition setup and telemetry exporter examples. The
 exporter is compiled but does not contact a collector. Other partial excerpts
 are not a substitute for the runnable examples under `examples/`.

@@ -11,7 +11,7 @@ enum ComponentKind
     Cancelled,
 }
 
-/// <summary>Leaf result normalized to what composition needs. Never carries the typed value: the stored wire JSON is authoritative.</summary>
+/// <summary>Leaf result normalized to what composition needs. Never carries the typed value: the stored JSON is authoritative.</summary>
 sealed record ComponentRun(
     ComponentKind Kind,
     OutputRef? Output,
@@ -213,6 +213,12 @@ sealed class SlotJournal(ICompositionStore store, Guid draftId, string slotId, G
         {
             var detail =
                 $"attempt={record.AttemptId};n={record.AttemptNumber};provider={record.Provider};outcome={record.Outcome};in={record.InputTokens};out={record.OutputTokens}";
+            if (record.Rejection is { } issue)
+            {
+                // Record the classification without persisting a parser's free-form text.
+                detail += $";rejection={issue}";
+            }
+
             var result = await store
                 .AppendEventAsync(
                     new(

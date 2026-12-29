@@ -65,13 +65,22 @@ public sealed partial class ExtractParties : PromptCommand<SourceText, Parties>
 }
 
 /// <summary>Declares the detailed line-item extraction command.</summary>
-public sealed partial class ExtractLineItems : PromptCommand<SourceText, LineItems>
+[PromptCommand("example.lines", VerifySchema = true)]
+public sealed partial class ExtractLineItems
+    : PromptCommand<SourceText, LineItems>,
+        IResultParser<LineItems>
 {
     /// <summary>Stable command identity.</summary>
     public const string Id = "example.lines";
 
     /// <summary>Prompt template rendered from the typed parameters.</summary>
-    public const string UserTemplate = "LINES {Document}";
+    public const string UserTemplate = "LINES {Document}. Return one SKU per line.";
+
+    // The dependency reads this count from normalized ledger JSON under NativeAOT.
+    static ParseResult<LineItems> IResultParser<LineItems>.Parse(string text) =>
+        new ParseResult<LineItems>.Parsed(
+            new(text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length)
+        );
 }
 
 /// <summary>Declares an alternate line-item extraction command.</summary>

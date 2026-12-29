@@ -19,7 +19,11 @@ public sealed record AttemptCorrelation(
     int AttemptNumber,
     string? Profile,
     ActivityContext Parent
-);
+)
+{
+    /// <summary>Cache middleware should skip reads and writes after a rejected answer so retries can obtain a fresh response.</summary>
+    public bool BypassCache { get; init; }
+}
 
 /// <summary>
 /// Flow-local carrier for <see cref="AttemptCorrelation"/>. The runtime sets it only around each

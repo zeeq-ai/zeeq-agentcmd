@@ -12,7 +12,7 @@ using Zeeq.AgentCmd;
 namespace AgentCmd.CommandRoot.Tests;
 
 [NotInParallel]
-public class ProfileTests
+public partial class ProfileTests
 {
     static ChatResponse Answer(string model, decimal total = 12) =>
         new(new ChatMessage(ChatRole.Assistant, $"{{\"Total\":{total},\"Currency\":\"USD\"}}"))
@@ -80,7 +80,9 @@ public class ProfileTests
             bool fallback = true,
             int retries = 2,
             ExecutionBudget? budget = null,
-            RetryPolicy? policy = null
+            RetryPolicy? policy = null,
+            JsonRequestMode primaryMode = JsonRequestMode.NativeSchema,
+            JsonRequestMode fallbackMode = JsonRequestMode.NativeSchema
         )
         {
             OpenAI = openAI;
@@ -95,9 +97,16 @@ public class ProfileTests
                         "openai-model",
                         .2f,
                         policy ?? new(retries, TimeSpan.Zero, false),
-                        fallback ? catalog.Anthropic : null
+                        fallback ? catalog.Anthropic : null,
+                        Defaults: new() { JsonMode = primaryMode }
                     ),
-                    new ExecutionProfile(catalog.Anthropic, "anthropic", "anthropic-model", .8f),
+                    new ExecutionProfile(
+                        catalog.Anthropic,
+                        "anthropic",
+                        "anthropic-model",
+                        .8f,
+                        Defaults: new() { JsonMode = fallbackMode }
+                    ),
                 },
                 new Dictionary<string, ProviderRegistration>
                 {

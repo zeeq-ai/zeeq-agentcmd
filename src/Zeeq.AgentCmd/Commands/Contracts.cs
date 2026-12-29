@@ -14,6 +14,11 @@ public sealed class PromptCommandAttribute(string id) : Attribute
     public int Revision { get; set; } = 1;
     /// <summary>Optional named execution profile.</summary>
     public string Profile { get; set; } = "";
+    /// <summary>Verify the generated JSON Schema locally before typed validation, even on text-only routes.</summary>
+    public bool VerifySchema
+    {
+        get; set;
+    }
     /// <summary>Source-generated JSON serializer context, when explicitly supplied.</summary>
     public Type? JsonContext
     {
@@ -63,7 +68,36 @@ public sealed record PromptDescriptor<TP, TR>(
     Func<TR, string?> ValidateResult,
     CommandJsonContract<TP, TR>? Contract = null,
     Action<ChatSettingsPatch>? ConfigureDefaults = null,
-    IRuntimeBinding<TP>? RuntimeBinding = null);
+    IRuntimeBinding<TP>? RuntimeBinding = null)
+{
+    /// <summary>Optional text parser. Absence selects the generated JSON reader.</summary>
+    public Func<string, ParseResult<TR>>? ParseResult
+    {
+        get; init;
+    }
+    /// <summary>Requests local validation against the same schema used for generation.</summary>
+    public bool VerifySchema
+    {
+        get; init;
+    }
+    /// <summary>Generated phase information lets routing distinguish invalid structure from a rejected value without inspecting error text.</summary>
+    public Func<TR, (string? Reason, bool Structural)>? CheckResult
+    {
+        get; init;
+    }
+}
+
+/// <summary>Either a complete parsed result or an explicit rejection of malformed text.</summary>
+/// <typeparam name="TResult">The command's typed result.</typeparam>
+public closed record ParseResult<TResult>
+{
+    /// <summary>The framework normalizes this value through the command's JSON contract for storage and replay.</summary>
+    /// <param name="Value">The whole result, before command validation.</param>
+    public sealed record Parsed(TResult Value) : ParseResult<TResult>;
+    /// <summary>The model response could not be parsed. The profile determines retry eligibility.</summary>
+    /// <param name="Reason">A safe explanation that omits response content.</param>
+    public sealed record Invalid(string Reason) : ParseResult<TResult>;
+}
 
 /// <summary>Application call site associated with an invocation.</summary>
 /// <param name="Member">Calling member name.</param>

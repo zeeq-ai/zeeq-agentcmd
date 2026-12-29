@@ -227,6 +227,11 @@ public sealed class PromptGenerator : IIncrementalGenerator
                     }
                 }
 
+                if (item.Key == "VerifySchema")
+                {
+                    model.VerifySchema = item.Value.Value is true;
+                }
+
                 if (item.Key == "JsonContext")
                 {
                     explicitContext = item.Value.Value as INamedTypeSymbol;
@@ -350,6 +355,31 @@ public sealed class PromptGenerator : IIncrementalGenerator
             out model.ResultValidatorInterface,
             Fail
         );
+        var parser = compilation.GetTypeByMetadataName("Zeeq.AgentCmd.IResultParser`1");
+        foreach (
+            var contract in type.AllInterfaces.Where(i =>
+                SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, parser)
+            )
+        )
+        {
+            if (
+                !SymbolEqualityComparer.IncludeNullability.Equals(
+                    contract.TypeArguments[0],
+                    model.Result
+                )
+                || !type.Interfaces.Contains(contract, SymbolEqualityComparer.Default)
+                || type.FindImplementationForInterfaceMember(contract.GetMembers("Parse").Single())
+                    is not IMethodSymbol implementation
+                || !SymbolEqualityComparer.Default.Equals(implementation.ContainingType, type)
+            )
+            {
+                Fail(
+                    "Implement IResultParser<TResult> directly on the command with its exact result type."
+                );
+            }
+            model.ResultParser = true;
+        }
+
         foreach (var hook in type.GetMembers("ConfigureDefaults"))
         {
             if (
@@ -646,6 +676,18 @@ public sealed class PromptGenerator : IIncrementalGenerator
                     )
                     .Select(Attribute)
             );
+        // The command revision also versions the authored text grammar. Keep
+        // existing identities stable for commands that use ordinary JSON.
+        if (model.ResultParser)
+        {
+            policy +=
+                Frame("text-parser-v1")
+                + Frame(model.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (model.VerifySchema)
+        {
+            policy += Frame("verify-schema-2020-12-v1");
+        }
         var hash = Hash(
             Frame("contract-policy-v2")
                 + Frame(model.Id)
@@ -694,6 +736,17 @@ public sealed class PromptGenerator : IIncrementalGenerator
         );
         b.Append("internal static void __ValidateContract()=>__contract.Validate();\n");
         EmitValidation(b, model);
+        if (model.ResultParser)
+        {
+            // Generic dispatch reaches explicit static interface implementations without reflection.
+            b.Append("private static global::Zeeq.AgentCmd.ParseResult<")
+                .Append(tr)
+                .Append(
+                    "> __Parse<TCommand>(string text) where TCommand:global::Zeeq.AgentCmd.IResultParser<"
+                )
+                .Append(tr)
+                .Append("> => TCommand.Parse(text);\n");
+        }
         var bindingSignature = Hash(
             Frame("runtime-binding-v1")
                 + Frame(tp)
@@ -784,8 +837,15 @@ public sealed class PromptGenerator : IIncrementalGenerator
         }
 
         b.Append(
-                "return values.AsReadOnly(); },p=>__ValidateInput(p),p=>__ValidateResult(p),__contract,__ApplyDefaults,new __RuntimeBinding());\n"
+                "return values.AsReadOnly(); },p=>__ValidateInput(p),p=>__ValidateResult(p),__contract,__ApplyDefaults,new __RuntimeBinding()) { CheckResult=__CheckResult"
             )
+            .Append(
+                model.ResultParser
+                    ? ", ParseResult=__Parse<" + CommandModels.Type(model.Type) + ">"
+                    : ""
+            )
+            .Append(model.VerifySchema ? ", VerifySchema=true" : "")
+            .Append(" };\n")
             .Append("[global::System.CodeDom.Compiler.GeneratedCode(\"AgentCmd\",\"1\")] public ")
             .Append(model.Type.Name)
             .Append(
@@ -944,7 +1004,7 @@ public sealed class PromptGenerator : IIncrementalGenerator
                     .Append("(value);\n");
             }
 
-            b.Append("private static string? __Validate")
+            b.Append("private static string? __Structure")
                 .Append(suffix)
                 .Append('(')
                 .Append(CommandModels.Type(type))
@@ -979,7 +1039,30 @@ public sealed class PromptGenerator : IIncrementalGenerator
                         + ">(value!)"
                 : hook is null ? "null"
                 : hook + "(value!)";
-            b.Append("return ").Append(call).Append("; }\n");
+            b.Append("return null; }\n");
+            if (suffix == "Result")
+            {
+                // Keep the legacy string-returning surface for composition and expose the
+                // phase for live decisions. Never run an authored hook twice per check.
+                b.Append("private static (string? Reason,bool Structural) __CheckResult(")
+                    .Append(CommandModels.Type(type))
+                    .Append(
+                        " value) { var error=__StructureResult(value); if(error is not null) { return (error,true); } return ("
+                    )
+                    .Append(call)
+                    .Append(",false); }\n")
+                    .Append("private static string? __ValidateResult(")
+                    .Append(CommandModels.Type(type))
+                    .Append(" value)=>__CheckResult(value).Reason;\n");
+            }
+            else
+            {
+                b.Append("private static string? __ValidateInput(")
+                    .Append(CommandModels.Type(type))
+                    .Append(" value)=>__StructureInput(value) ?? ")
+                    .Append(call)
+                    .Append(";\n");
+            }
         }
         void Check(string expression, ITypeSymbol type)
         {

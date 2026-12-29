@@ -6,6 +6,7 @@
     <Description>Typed prompt commands and aggregate composition over Microsoft.Extensions.AI, with C# source generation.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="JsonSchema.Net" />
     <PackageReference Include="Microsoft.Extensions.AI" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
   </ItemGroup>

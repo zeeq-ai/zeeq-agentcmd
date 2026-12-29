@@ -547,13 +547,12 @@ public sealed partial class CommandRuntime : IDisposable
                     new ExecutionFailure.HookFailure(context, "Project", snapshot)
                 );
             }
-            ChatResponseFormat format;
+            OutputCheck<TP, TR> output;
             try
             {
-                format = ChatResponseFormat.ForJsonSchema(
-                    descriptor.Schema.Value,
-                    descriptor.SchemaName
-                );
+                // Compile any required verifier before the first reservation. A bad
+                // schema is a setup error and must never trigger another paid call.
+                output = new(descriptor);
             }
             catch (Exception)
             {
@@ -723,7 +722,7 @@ public sealed partial class CommandRuntime : IDisposable
             {
                 return new Outcome<TR>.Failed(new ExecutionFailure.Cancelled(context, snapshot));
             }
-            ChatResponse response;
+            CheckedOutput<TR> decision;
             activity?.SetTag("agentcmd.run.id", runId.ToString());
             var messages =
                 system.Length == 0
@@ -746,13 +745,35 @@ public sealed partial class CommandRuntime : IDisposable
                     settings.DefaultTemperature,
                     journal
                 );
+            // Attach the same route to every terminal outcome, including failures.
+            // A finally block would run after the immutable failure had been built.
+            void CaptureRoute()
+            {
+                var attempts = routed?.Capture;
+                snapshot = snapshot! with
+                {
+                    Routing = attempts,
+                    Experiment = experimentPrepared?.Evidence is { } evidence
+                        ? evidence with
+                        {
+                            Attempts = attempts?.Attempts,
+                        }
+                        : snapshot.Experiment,
+                };
+            }
+
             try
             {
-                response = await (
+                decision = await (
                     routed is not null
-                        ? routed.GetResponseAsync(
+                        ? routed.ExecuteCheckedAsync(
                             messages,
-                            new ChatOptions { Temperature = temperature, ResponseFormat = format },
+                            new ChatOptions
+                            {
+                                Temperature = temperature,
+                                ResponseFormat = output.Format,
+                            },
+                            output.Inspect,
                             ct
                         )
                         : SingleAttemptAsync()
@@ -760,15 +781,13 @@ public sealed partial class CommandRuntime : IDisposable
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                if (routed is not null)
-                {
-                    snapshot = snapshot with { Routing = routed.Capture };
-                }
+                CaptureRoute();
 
                 return new Outcome<TR>.Failed(new ExecutionFailure.Cancelled(context, snapshot));
             }
             catch (ExecutionJournalUnavailableException)
             {
+                CaptureRoute();
                 return new Outcome<TR>.Failed(
                     new ExecutionFailure.ConfigurationFailure(
                         context,
@@ -779,102 +798,48 @@ public sealed partial class CommandRuntime : IDisposable
             }
             catch (Exception)
             {
-                if (routed is not null)
-                {
-                    snapshot = snapshot with { Routing = routed.Capture };
-                }
+                CaptureRoute();
 
                 return new Outcome<TR>.Failed(
                     new ExecutionFailure.ProviderFailure(context, "Model request failed", snapshot)
                 );
             }
-            finally
+            CaptureRoute();
+            if (decision.Issue is not null)
             {
-                if (routed is not null)
-                {
-                    snapshot = snapshot with { Routing = routed.Capture };
-                }
-            }
-            TR? result;
-            try
-            {
-                result = JsonSerializer.Deserialize(
-                    response.Text,
-                    descriptor.Contract?.Result ?? descriptor.ResultType!
-                );
-            }
-            catch (JsonException)
-            {
-                return new Outcome<TR>.Failed(
-                    new ExecutionFailure.InvalidOutput(context, "Invalid JSON result", snapshot)
-                );
-            }
-            if (result is null)
-            {
-                return new Outcome<TR>.Failed(
-                    new ExecutionFailure.InvalidOutput(context, "Null result", snapshot)
-                );
+                return new Outcome<TR>.Failed(decision.Failure(context, snapshot));
             }
 
-            string? validation;
-            try
-            {
-                validation = descriptor.ValidateResult(result);
-            }
-            catch (Exception)
-            {
-                return new Outcome<TR>.Failed(
-                    new ExecutionFailure.HookFailure(context, "ValidateResult", snapshot)
-                );
-            }
-            if (validation is not null)
-            {
-                return new Outcome<TR>.Failed(
-                    new ExecutionFailure.InvalidOutput(context, validation, snapshot)
-                );
-            }
-
-            if (experimentPrepared is not null)
-            {
-                snapshot = snapshot with
-                {
-                    Experiment = experimentPrepared.Evidence with
-                    {
-                        Attempts = routed?.Capture?.Attempts,
-                    },
-                };
-            }
             OutputDelivery delivery;
             try
             {
-                // Preserve the exact provider JSON as evidence. Typed projection
-                // is for consumers; reserializing it could erase unknown fields
-                // or explicit nulls needed by later audits and field-level grades.
-                using var wire = JsonDocument.Parse(response.Text);
+                // One ledger write, after acceptance. A normalized text record must
+                // remain distinguishable from an original provider JSON document.
+                var version = descriptor.Revision.ToString(
+                    System.Globalization.CultureInfo.InvariantCulture
+                );
+                if (descriptor.ParseResult is not null)
+                {
+                    version = "normalized-v1/" + version;
+                }
+
                 var stored = experimentPrepared is null
                     ? ledger.RecordOutput(
                         runId,
                         id,
-                        wire.RootElement,
-                        descriptor.Revision.ToString(
-                            System.Globalization.CultureInfo.InvariantCulture
-                        ),
+                        decision.Document,
+                        version,
                         activity?.Context ?? default,
                         actor
                     )
                     : ledger.RecordProducedOutputWithEvidence(
                         runId,
                         new ProducerRef.CommandExecution(id),
-                        wire.RootElement,
-                        descriptor.Revision.ToString(
-                            System.Globalization.CultureInfo.InvariantCulture
-                        ),
+                        decision.Document,
+                        version,
                         activity?.Context ?? default,
                         actor,
-                        experimentPrepared.Evidence with
-                        {
-                            Attempts = routed?.Capture?.Attempts,
-                        }
+                        snapshot.Experiment!
                     );
                 delivery = stored switch
                 {
@@ -899,11 +864,19 @@ public sealed partial class CommandRuntime : IDisposable
                     }
                 )
             );
-            return new Outcome<TR>.Success(result, runId, delivery, caller, snapshot, context);
-            async Task<ChatResponse> SingleAttemptAsync()
+            return new Outcome<TR>.Success(
+                decision.Value!,
+                runId,
+                delivery,
+                caller,
+                snapshot,
+                context
+            );
+            async Task<CheckedOutput<TR>> SingleAttemptAsync()
             {
                 var attemptId = Guid.NewGuid();
                 ChatResponse? answer = null;
+                OutputIssue? rejection = null;
                 var attemptOutcome = "failed";
                 // The journal is a gate, unlike best-effort event delivery. A
                 // failed pre-send append must stop this attempt before spend.
@@ -931,12 +904,21 @@ public sealed partial class CommandRuntime : IDisposable
                         {
                             Temperature = effective,
                             ModelId = settings.Model,
-                            ResponseFormat = format,
+                            ResponseFormat = output.Format,
                         },
                         ct
                     );
-                    attemptOutcome = "success";
-                    return answer;
+                    ct.ThrowIfCancellationRequested();
+                    var checkedResult = output.Inspect(answer);
+                    ct.ThrowIfCancellationRequested();
+                    rejection = checkedResult.Issue;
+                    if (rejection is { } issue)
+                    {
+                        attempt?.SetStatus(ActivityStatusCode.Error);
+                        attempt?.SetTag("agentcmd.output.issue", issue.ToString());
+                    }
+                    attemptOutcome = rejection is null ? "success" : "rejected";
+                    return checkedResult;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -953,7 +935,10 @@ public sealed partial class CommandRuntime : IDisposable
                         Outcome: attemptOutcome,
                         InputTokens: answer?.Usage?.InputTokenCount,
                         OutputTokens: answer?.Usage?.OutputTokenCount
-                    );
+                    )
+                    {
+                        Rejection = rejection,
+                    };
                     // A failed post-send journal write must not discard a good
                     // response. Its reservation remains unknown until the host reconciles it.
                     try

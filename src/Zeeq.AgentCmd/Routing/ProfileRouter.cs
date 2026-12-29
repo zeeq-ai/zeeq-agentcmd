@@ -71,13 +71,40 @@ public enum FailureKind
     /// <summary>Non-retryable failure.</summary>
     Permanent,
     /// <summary>Caller-requested cancellation, which stops routing.</summary>
-    Cancelled
+    Cancelled,
+    /// <summary>The client returned a response that failed command output checks.</summary>
+    InvalidOutput
 }
 /// <summary>Retry settings applied per profile before its fallback.</summary>
-/// <param name="MaxRetries">Maximum retries after the initial attempt.</param>
+/// <param name="MaxRetries">Shared retry allowance after the first attempt. Positive values include parsing retries by default.</param>
 /// <param name="InitialDelay">Initial exponential backoff delay; null uses the router default.</param>
 /// <param name="UseJitter">Whether to randomize the backoff delay.</param>
-public sealed record RetryPolicy(int MaxRetries = 0, TimeSpan? InitialDelay = null, bool UseJitter = true);
+public sealed record RetryPolicy(int MaxRetries = 0, TimeSpan? InitialDelay = null, bool UseJitter = true)
+{
+    /// <summary>Parsing shares MaxRetries with transport failures. Select None for transport-only behavior.</summary>
+    public OutputRetryMode Output { get; init; } = OutputRetryMode.Parsing;
+
+    /// <summary>Optional smaller cap on same-profile retries caused by rejected responses.</summary>
+    public int? MaxOutputRetries
+    {
+        get; init;
+    }
+
+    /// <summary>Allow an eligible rejection to switch profiles even with zero same-profile retries.</summary>
+    public bool FallbackOnInvalidOutput
+    {
+        get; init;
+    }
+
+    internal int OutputLimit => Output == OutputRetryMode.None ? 0 : Math.Min(MaxRetries, MaxOutputRetries ?? MaxRetries);
+
+    internal bool Allows(OutputIssue issue) => issue switch
+    {
+        OutputIssue.Parsing or OutputIssue.Structure => Output != OutputRetryMode.None,
+        OutputIssue.Validation => Output == OutputRetryMode.ParsingAndValidation,
+        _ => false
+    };
+}
 /// <summary>Shared limits across all retries and fallbacks in one execution.</summary>
 /// <param name="MaxAttempts">Maximum total provider attempts.</param>
 /// <param name="Timeout">Overall deadline; null uses the router default.</param>
@@ -107,7 +134,7 @@ public sealed record ProviderRegistration(Func<IChatClient> Factory, Func<Except
 /// <param name="RequestModel">Model requested from the provider.</param>
 /// <param name="Temperature">Effective request temperature, if any.</param>
 /// <param name="Kind">Initial, retry or fallback attempt label.</param>
-/// <param name="Outcome">Success, failure or cancellation outcome label.</param>
+/// <param name="Outcome">One of success, rejected, failed or cancelled. A rejected response can carry billable usage.</param>
 /// <param name="Failure">Classified failure, or null on success.</param>
 /// <param name="ResponseModel">Model reported by the provider, if available.</param>
 /// <param name="ResponseId">Provider response identifier, if available.</param>
@@ -119,7 +146,14 @@ public sealed record ProviderRegistration(Func<IChatClient> Factory, Func<Except
 /// <param name="RequestSettings">Portable settings sent to the configured client pipeline, when captured.</param>
 public sealed record Attempt(int Number, string Profile, string Provider, string RequestModel, float? Temperature, string Kind, string Outcome,
     FailureKind? Failure, string? ResponseModel, string? ResponseId, long? InputTokens, long? OutputTokens, double DurationSeconds,
-    CommandExecutionContext? Context = null, Guid AttemptId = default, ProfileDefaults? RequestSettings = null);
+    CommandExecutionContext? Context = null, Guid AttemptId = default, ProfileDefaults? RequestSettings = null)
+{
+    /// <summary>Safe output rejection category. The observed response ID and usage still describe the client call.</summary>
+    public OutputIssue? Rejection
+    {
+        get; init;
+    }
+}
 /// <summary>Evidence of the requested profile, serving profile and attempts for one route.</summary>
 /// <param name="RequestedProfile">Initially requested profile identifier.</param>
 /// <param name="ServedProfile">Profile that succeeded, or null when no attempt succeeded.</param>
@@ -202,6 +236,21 @@ public sealed class ProfileRouter : IDisposable
             Part(Number(retry.MaxRetries));
             Part(retry.InitialDelay?.Ticks.ToString(CultureInfo.InvariantCulture));
             Part(retry.UseJitter ? "true" : "false");
+            // Preserve transport-only fingerprints. The new parsing default changes
+            // what can spend another attempt even on an unchanged profile.
+            var outputFallback = retry.Output != OutputRetryMode.None && retry.FallbackOnInvalidOutput && profile.Fallback is not null;
+            if (retry.OutputLimit > 0 || outputFallback)
+            {
+                Part("output-retry-v1");
+                Part(retry.Output.ToString());
+                Part(Number(retry.OutputLimit));
+                Part(outputFallback ? "true" : "false");
+            }
+            if (profile.Defaults is { JsonMode: not JsonRequestMode.NativeSchema } output)
+            {
+                Part("json-mode-v1");
+                Part(output.JsonMode.ToString());
+            }
             Part(profile.AttemptTimeout?.Ticks.ToString(CultureInfo.InvariantCulture));
             if (profile.Defaults is { IsEmpty: false } || registrations[profile.Provider].FixedModel is not null)
             {
@@ -326,7 +375,7 @@ public sealed class ProfileRouter : IDisposable
                 errors.Add($"Invalid request defaults for '{p.Key.Id}'");
             }
 
-            if (p.Retry is { } r && (r.MaxRetries is < 0 or > 20 || r.InitialDelay is { } d && (d < TimeSpan.Zero || d > TimeSpan.FromMinutes(1))))
+            if (p.Retry is { } r && (r.MaxRetries is < 0 or > 20 || r.MaxOutputRetries is < 0 or > 20 || !Enum.IsDefined(r.Output) || r.InitialDelay is { } d && (d < TimeSpan.Zero || d > TimeSpan.FromMinutes(1))))
             {
                 errors.Add($"Invalid retry policy for '{p.Key.Id}'");
             }
@@ -502,7 +551,8 @@ public sealed class ProfileRouter : IDisposable
         }
     }
 
-    internal async Task<ChatResponse> ExecuteAsync(RoutedProfileClient view, IEnumerable<ChatMessage> input, ChatOptions? patch, CancellationToken callerToken)
+    internal async Task<CheckedOutput<TResult>> ExecuteAsync<TResult>(RoutedProfileClient view, IEnumerable<ChatMessage> input,
+        ChatOptions? patch, Func<ChatResponse, CheckedOutput<TResult>> inspect, bool commandFormat, CancellationToken callerToken)
     {
         var records = new List<Attempt>();
         string? served = null;
@@ -531,6 +581,7 @@ public sealed class ProfileRouter : IDisposable
             }
 
             var messages = input.Select(m => m.Clone()).ToArray();
+            var bypassCache = false;
             parent?.SetTag("agentcmd.profile.requested", requested);
             while (true)
             {
@@ -541,6 +592,7 @@ public sealed class ProfileRouter : IDisposable
                 }
                 var retry = profile.Retry ?? new();
                 FailureKind failure = FailureKind.Permanent;
+                var outputRetries = 0;
                 Exception? last = null;
                 for (int i = 0; i <= retry.MaxRetries; i++)
                 {
@@ -566,12 +618,21 @@ public sealed class ProfileRouter : IDisposable
                     options.Temperature = patch?.Temperature ?? profile.Temperature ?? profile.Defaults?.Temperature ?? view.DefaultTemperature;
                     profile.Defaults?.Apply(options);
                     // Snapshot before the client pipeline runs: middleware or the provider may mutate its options.
+                    // Correlation is independent of command semantics. A raw IChatClient
+                    // caller can supply a context and still owns its response format.
+                    var mode = commandFormat ? profile.Defaults?.JsonMode ?? JsonRequestMode.NativeSchema : JsonRequestMode.NativeSchema;
+                    var request = OutputPolicy.Prepare(messages, options, mode);
                     var requestSettings = new ProfileDefaults(options.Temperature, options.MaxOutputTokens,
-                        options.Reasoning?.Effort, options.TopP, options.TopK, options.Reasoning?.Output);
+                        options.Reasoning?.Effort, options.TopP, options.TopK, options.Reasoning?.Output)
+                    {
+                        JsonMode = mode
+                    };
                     var number = records.Count + 1;
                     var attemptId = Guid.NewGuid();
                     var started = Stopwatch.StartNew();
-                    ChatResponse? response = null, observed = null;
+                    ChatResponse? observed = null;
+                    CheckedOutput<TResult>? decision = null;
+                    bool completionLost = false;
                     if (view.Context is { } execution)
                     {
                         // Reserve before every send, including retries and fallback.
@@ -592,9 +653,12 @@ public sealed class ProfileRouter : IDisposable
                         try
                         {
                             // Provider capture reads this once at call start; a late completion keeps it.
-                            using (view.Context is { } owner ? AttemptScope.Begin(new(owner, attemptId, number, profile.Key.Id, span?.Context ?? default)) : null)
+                            using (view.Context is { } owner ? AttemptScope.Begin(new(owner, attemptId, number, profile.Key.Id, span?.Context ?? default)
                             {
-                                observed = await AwaitProvider(provider.Client.GetResponseAsync(messages.Select(m => m.Clone()), options, attemptToken.Token), attemptToken.Token).ConfigureAwait(false);
+                                BypassCache = bypassCache
+                            }) : null)
+                            {
+                                observed = await AwaitProvider(provider.Client.GetResponseAsync(request, options, attemptToken.Token), attemptToken.Token).ConfigureAwait(false);
                             }
                             callerToken.ThrowIfCancellationRequested();
                             if (attemptToken.IsCancellationRequested)
@@ -602,8 +666,11 @@ public sealed class ProfileRouter : IDisposable
                                 throw new TimeoutException("Attempt exceeded its deadline");
                             }
 
-                            response = observed;
-                            failure = default;
+                            if (observed is null)
+                            {
+                                throw new InvalidOperationException("Provider returned no response");
+                            }
+                            last = null;
                         }
                         catch (Exception error)
                         {
@@ -631,31 +698,66 @@ public sealed class ProfileRouter : IDisposable
                             span?.SetStatus(ActivityStatusCode.Error);
                             span?.SetTag("error.type", failure.ToString());
                         }
+                        // Acceptance belongs to this attempt, outside the provider catch.
+                        // Rejection must retain the receipt and bypass provider classifiers.
+                        if (last is null && observed is not null)
+                        {
+                            decision = inspect(observed);
+                            if (callerToken.IsCancellationRequested || ct.IsCancellationRequested)
+                            {
+                                decision = null;
+                                failure = callerToken.IsCancellationRequested ? FailureKind.Cancelled : FailureKind.Timeout;
+                            }
+                            else if (decision.Issue is { } issue)
+                            {
+                                failure = FailureKind.InvalidOutput;
+                                span?.SetTag("agentcmd.output.issue", issue.ToString());
+                            }
+                            if (decision is not { Issue: null })
+                            {
+                                span?.SetStatus(ActivityStatusCode.Error);
+                                span?.SetTag("error.type", failure.ToString());
+                            }
+                        }
                         started.Stop();
-                        var outcome = response is not null ? "success" : failure == FailureKind.Cancelled ? "cancelled" : "failed";
+                        var outcome = decision switch
+                        {
+                            { Issue: null } => "success",
+                            not null => "rejected",
+                            _ => failure == FailureKind.Cancelled ? "cancelled" : "failed"
+                        };
                         var attemptTags = new TagList { { "agentcmd.profile", profile.Key.Id }, { "gen_ai.provider.name", profile.Provider }, { "agentcmd.attempt.kind", kind }, { "outcome", outcome } };
+                        if (decision?.Issue is { } category)
+                        {
+                            attemptTags.Add("agentcmd.output.issue", category.ToString());
+                        }
                         ProfileTelemetry.Attempts.Add(1, attemptTags);
                         ProfileTelemetry.AttemptDuration.Record(started.Elapsed.TotalSeconds, attemptTags);
                         span?.SetTag("gen_ai.response.model", observed?.ModelId);
                         span?.SetTag("gen_ai.response.id", observed?.ResponseId);
-                        records.Add(new(number, profile.Key.Id, profile.Provider, profile.Model, requestSettings.Temperature, kind, outcome, response is null ? failure : null,
-                            observed?.ModelId, observed?.ResponseId, observed?.Usage?.InputTokenCount, observed?.Usage?.OutputTokenCount, started.Elapsed.TotalSeconds, view.Context, attemptId, requestSettings));
+                        records.Add(new(number, profile.Key.Id, profile.Provider, profile.Model, requestSettings.Temperature, kind, outcome, decision is { Issue: null } ? null : failure,
+                            observed?.ModelId, observed?.ResponseId, observed?.Usage?.InputTokenCount, observed?.Usage?.OutputTokenCount, started.Elapsed.TotalSeconds, view.Context, attemptId, requestSettings)
+                        {
+                            Rejection = decision?.Issue
+                        });
                         if (view.Context is { } completed)
                         {
-                            var finished = new ExecutionEvent("attempt.finished", completed, attemptId, number, profile.Provider, outcome, observed?.Usage?.InputTokenCount, observed?.Usage?.OutputTokenCount);
+                            var finished = new ExecutionEvent("attempt.finished", completed, attemptId, number, profile.Provider, outcome, observed?.Usage?.InputTokenCount, observed?.Usage?.OutputTokenCount) { Rejection = decision?.Issue };
                             try
                             {
                                 await ExecutionJournal.AppendAsync(view.Journal, finished, CancellationToken.None);
                             }
-                            catch (ExecutionJournalUnavailableException) { }
+                            catch (ExecutionJournalUnavailableException) { completionLost = true; }
                             await ExecutionEvents.EmitSafelyAsync(view.Events, finished);
                         }
                     }
-                    if (response is not null)
+                    if (decision is { Issue: null })
                     {
+                        // A lost receipt still leaves a composition pending. Do not discard
+                        // an accepted result or call the provider again to repair the journal.
                         served = profile.Key.Id;
                         parent?.SetTag("agentcmd.profile.served", served);
-                        return response;
+                        return decision;
                     }
                     if (callerToken.IsCancellationRequested)
                     {
@@ -667,9 +769,35 @@ public sealed class ProfileRouter : IDisposable
                         throw new RouteException(FailureKind.Timeout, "execution_deadline", last);
                     }
 
-                    if (!Eligible(failure))
+                    if (decision?.Issue is { } rejection)
+                    {
+                        // Both kinds of retry consume the same profile allowance. Falling
+                        // back changes destination and therefore needs separate consent.
+                        var canRetry = i < retry.MaxRetries && outputRetries < retry.OutputLimit;
+                        if (!retry.Allows(rejection) || records.Count >= budget.MaxAttempts
+                            || !canRetry && (!retry.FallbackOnInvalidOutput || profile.Fallback is null))
+                        {
+                            return decision;
+                        }
+                        if (completionLost)
+                        {
+                            throw new ExecutionJournalUnavailableException();
+                        }
+                        bypassCache = true;
+                        if (!canRetry)
+                        {
+                            break;
+                        }
+                        outputRetries++;
+                    }
+                    else if (!Eligible(failure))
                     {
                         throw new RouteException(failure, "provider_failure", last);
+                    }
+                    else if (completionLost && records.Count < budget.MaxAttempts && (i < retry.MaxRetries || profile.Fallback is not null))
+                    {
+                        // A missing durable receipt cannot authorize another paid send.
+                        throw new ExecutionJournalUnavailableException();
                     }
 
                     if (records.Count >= budget.MaxAttempts)
@@ -774,7 +902,14 @@ public sealed class RoutedProfileClient : IChatClient
     }
     // Create one view per execution; provider clients and policies are shared by the owning router.
     /// <inheritdoc/>
-    public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) => router.ExecuteAsync(this, messages, options, cancellationToken);
+    public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+        (await router.ExecuteAsync<ChatResponse>(this, messages, options, static response => new(response), commandFormat: false, cancellationToken).ConfigureAwait(false)).Value!;
+
+    // Carry typed state on the call stack. Shared provider clients never receive a
+    // command object or a parser via ChatOptions or ambient state.
+    internal Task<CheckedOutput<TResult>> ExecuteCheckedAsync<TResult>(IEnumerable<ChatMessage> messages, ChatOptions options,
+        Func<ChatResponse, CheckedOutput<TResult>> inspect, CancellationToken cancellationToken) =>
+        router.ExecuteAsync(this, messages, options, inspect, commandFormat: true, cancellationToken);
     /// <inheritdoc/>
     /// <exception cref="NotSupportedException">Streaming routing is not implemented.</exception>
     public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) => throw new NotSupportedException("Streaming commitment needs a separate routing implementation");

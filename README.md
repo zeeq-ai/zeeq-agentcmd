@@ -1,12 +1,18 @@
 # Zeeq.AgentCmd
 
-Typed prompt commands and aggregate composition over `Microsoft.Extensions.AI`. This is the first source library, version `0.1.0-alpha.1`, extracted from the tested designs in this repository. It targets .NET 11 and C# 15. `global.json` pins the SDK used by mise and CI.
+Typed prompt commands and aggregate composition over `Microsoft.Extensions.AI`. This is the first source library, version `0.1.0-alpha.2`, extracted from the tested designs in this repository. It targets .NET 11 and C# 15. `global.json` pins the SDK used by mise and CI.
 
 [Documentation](https://zeeq-ai.github.io/zeeq-agentcmd/) · [Offline quick start](docs/content/1.getting-started/3.quick-start.md) · [Build the documentation site](docs/README.md)
 
 AgentCmd is available under the [MIT License](LICENSE).
 
 The core NuGet package includes the runtime, source generators and registration analyzers. Its generator emits AOT-safe serializer metadata directly. A consumer needs one `PackageReference`; it does not need a handwritten command constructor, serializer context, JSON schema, registration table or MSBuild import. Provider extraction and OpenTelemetry are separate optional packages.
+
+## Upgrade to 0.1.0-alpha.2
+
+**Breaking retry change.** Named profiles with positive `MaxRetries` now spend that shared allowance on malformed or structurally invalid responses as well as transient provider failures. Existing callers can incur additional provider charges. Set `RetryPolicy.Output` to `OutputRetryMode.None` to preserve transport-only behavior. Rebuild generated commands when upgrading.
+
+Ordinary commands automatically deserialize JSON. Use `IResultParser<TResult>` for a custom text grammar and `VerifySchema = true` on `[PromptCommand]` for local schema verification. Business-rule retries and output fallback each require explicit configuration. The [offline retry guide](docs/content/2.guides/2.retry-and-fallback.md) shows both the default JSON path and a line-delimited parser.
 
 ## Author a command
 
@@ -124,8 +130,8 @@ and per-attempt timeout are optional `AddProfile` arguments; `UseBudget` bounds
 the whole route. Model-policy middleware still validates model-specific limits
 and unsupported temperature/reasoning combinations. Omitted settings stay omitted.
 
-Defaults and fixed bindings enter composition replay identity. Legacy routes keep
-their original fingerprint. Host middleware configuration is outside that identity;
+Defaults, fixed bindings and effective retry behavior enter composition replay
+identity. Equivalent transport-only routes retain their original fingerprint. Host middleware configuration is outside that identity;
 hosts must version request/trial keys when changing such external behavior.
 
 ## Try runtime variants
